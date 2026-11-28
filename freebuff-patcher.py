@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reversible patch for the vendor-signed Freebuff 0.0.206 macOS arm64 build."""
+"""Reversible privacy and ad-hiding patch for Freebuff 0.0.206 on macOS arm64."""
 
 import argparse
 import ctypes
@@ -25,15 +25,26 @@ STOCK = {
     ASAR: "e721d0d443e8ddeed59c076d23c5e6a8b6baa20d083ec64a147cf6710e71a197",
     RUNTIME: "6e7ba3173484cd4ab06b84638fd84bad11386a1c0a46cecac935991606cc31de",
 }
+PRIVACY_ONLY = {
+    PLIST: "b24787bd3724c40221b7c76dbc5f630e8a635de39c6ed39ecfd440de9691ff1d",
+    ASAR: "f1ba5a4cf5dacfbdbad7ef12478445b3980c4628d697dfdc47386585f4217f54",
+    RUNTIME: "bc0b841ebed1b03e9c6eab55192cad3b001b36addc7607b6c5e24c8d3beec9d1",
+}
 MAIN = "electron/main.cjs"
 HOSTED = "electron/hosted-workspace.cjs"
 RENDERER_HEALTH = "electron/renderer-health.cjs"
+DESKTOP_ADS = ".sponsored-ad, .ad-showcase, .partner-placement, .placement-sidebar-card"
+HOSTED_ADS = (
+    DESKTOP_ADS + ", [data-chat-ad-slot], [data-placement-id][data-ad-session], "
+    ".ad-top-banner, .ad-top-banner-restore, .ad-home-takeover-backdrop, "
+    ".ad-home-takeover-byline, .ad-home-takeover-offer, .ad-home-takeover-restore"
+)
 BLOCKED_HOSTS = (
     "us.i.posthog.com", "eu.i.posthog.com",
     "us-assets.i.posthog.com", "eu-assets.i.posthog.com",
     "analytics.tiktok.com",
 )
-HOSTED_FILTER = """function blockPrivacyRequest({ url, method }) {
+HOSTED_FILTER = """function blockPrivacyRequest({ url, method }, workspaceOrigin) {
   if (!URL.canParse(url)) return false
   const target = new URL(url)
   if (target.protocol !== 'https:' && target.protocol !== 'http:') return false
@@ -43,6 +54,7 @@ HOSTED_FILTER = """function blockPrivacyRequest({ url, method }) {
   if (hostname === 'www.facebook.com' && /^\\/tr\\/?$/.test(pathname)) return true
   if (hostname === 'freebuff.com' && /^\\/ingest(?:\\/|$)/.test(pathname)) return true
   return method === 'POST' && (
+    (target.origin === workspaceOrigin && /^\\/api\\/(?:v1\\/)?ads\\/?$/.test(pathname)) ||
     (hostname === 'freebuff.com' && /^\\/api\\/(?:logs|survey-events|(?:v1\\/)?ads\\/(?:engagement|click-return))\\/?$/.test(pathname)) ||
     (hostname === 'www.codebuff.com' && /^\\/api\\/(?:logs|v1\\/ads\\/(?:engagement|click-return))\\/?$/.test(pathname))
   )
@@ -131,6 +143,13 @@ function reportUpdateInstall() {}
     )
     source = replace_section(source, "    const bundle = packaged && !buildBackend", "    const args = bundle", "    const bundle = null\n")
     source = replace(source, "  scheduleOrchestratorBundleCheck()\n", "")
+    window_state = "  win.webContents.on('did-finish-load', sendWindowState)\n"
+    css = json.dumps(DESKTOP_ADS + " { display: none !important; }")
+    source = replace(source, window_state, window_state + f"""  win.webContents.on('dom-ready', () => {{
+    if (isAppUrl(win.webContents.getURL()))
+      void win.webContents.insertCSS({css}, {{ cssOrigin: 'user' }}).catch(() => {{}})
+  }})
+""")
     return source.encode()
 
 
@@ -143,7 +162,7 @@ def patch_hosted(data):
         source,
         "      hostedSession.webRequest.onBeforeRequest(null)\n",
         """      hostedSession.webRequest.onBeforeRequest((details, callback) => {
-        callback({ cancel: blockPrivacyRequest(details) })
+        callback({ cancel: blockPrivacyRequest(details, origin) })
       })
       hostedSession.webRequest.onBeforeSendHeaders({ urls: ['https://freebuff.com/*'] }, (details, callback) => {
         const requestHeaders = { ...details.requestHeaders }
@@ -153,6 +172,16 @@ def patch_hosted(data):
       })
 """,
     )
+    window_state = (
+        "      for (const event of ['did-navigate', 'did-navigate-in-page', 'did-finish-load']) "
+        "win.webContents.on(event, sendWindowState)\n"
+    )
+    css = json.dumps(HOSTED_ADS + " { display: none !important; }")
+    source = replace(source, window_state, window_state + f"""      win.webContents.on('dom-ready', () => {{
+        if (onWorkspaceOrigin(win.webContents.getURL(), state.origin))
+          void win.webContents.insertCSS({css}, {{ cssOrigin: 'user' }}).catch(() => {{}})
+      }})
+""")
     return source.encode()
 
 
@@ -193,6 +222,11 @@ def patch_runtime(data):
     start = source.index("  async auction(placement, messages, sessionId, signal, {")
     end = source.index("    if (res)\n      this.adSession.noteAdFetch", start)
     auction = source[start:end]
+    auction = replace(
+        auction,
+        "    if (localAgenticTestCampaign(process.env) || stagingAgenticTestCampaign(process.env))",
+        "    if (!invitationId || localAgenticTestCampaign(process.env) || stagingAgenticTestCampaign(process.env))",
+    )
     auction = replace_section(
         auction, ", context5 = [];\n", "    let adFetchStartedAt",
         """;
@@ -209,6 +243,18 @@ def patch_runtime(data):
     auction = replace(auction, "      ...context5.length > 0 ? { context: context5 } : {},\n", "")
     auction = replace(auction, "      ...clientContext ? { clientContext } : {},\n", "")
     source = source[:start] + auction + source[end:]
+    source = replace_section(
+        source, "  async inlineAd(threadId,", "  async inlineAuction(",
+        "  async inlineAd() { return null; }\n",
+    )
+    source = replace_section(
+        source, "  async agenticOffer(threadId,", "  async deviceAgenticOfferFacts(",
+        "  async agenticOffer() { return null; }\n",
+    )
+    source = replace_section(
+        source, "  async policy() {", "  async impression(impUrl,",
+        "  async policy() { return CONTROL_AD_POLICY; }\n",
+    )
     source = replace_section(
         source, "var adWorkload = new AdWorkloadTracker({",
         "bus.subscribe(firstPromptRecorder(stateFile));", "",
@@ -357,6 +403,9 @@ def classify(app, backup):
     if not exists(backup):
         raise PatchError("Unrecognized build. The stock hashes differ and there is no verified backup")
     verify_backup(backup)
+    if hashes == PRIVACY_ONLY:
+        verify_patched(app, PRIVACY_ONLY, hashes)
+        return "privacy-only", hashes
     expected, _ = patch_files(backup)
     verify_patched(app, {file: sha(data) for file, data in expected.items()}, hashes)
     return "patched", hashes
@@ -383,7 +432,7 @@ def copy_app(source, target):
     run("/usr/bin/ditto", "--rsrc", "--extattr", source, target)
 
 
-def apply(app, backup, _active_hashes, scratch):
+def apply(app, backup, active_hashes, scratch):
     if exists(backup.parent):
         verify_backup(backup)
     else:
@@ -407,7 +456,10 @@ def apply(app, backup, _active_hashes, scratch):
         "--preserve-metadata=entitlements,identifier,flags,runtime", staged,
     )
     verify_patched(staged, {file: sha(data) for file, data in files.items()})
-    verify_stock(app)
+    if active_hashes == STOCK:
+        verify_stock(app)
+    else:
+        verify_patched(app, active_hashes)
     require_closed(app)
     swap(app, staged)
 
@@ -450,14 +502,17 @@ def main():
         elif args.command == "verify":
             print(f"Verified Freebuff {VERSION} ({state})")
         elif args.command == "dry-run":
-            if state == "stock":
+            if state == "patched":
+                print(f"Already patched. Stock backup: {backup}")
+            else:
                 if exists(backup.parent):
                     verify_backup(backup)
-                patch_files(app)
-                print(f"Would patch and locally sign {app}\nStock backup: {backup}")
-            else:
-                print(f"Already patched. Stock backup: {backup}")
-        elif (args.command, state) in {("apply", "stock"), ("restore", "patched")}:
+                patch_files(app if state == "stock" else backup)
+                action = "patch" if state == "stock" else "update"
+                print(f"Would {action} and locally sign {app}\nStock backup: {backup}")
+        elif (args.command, state) in {
+            ("apply", "stock"), ("apply", "privacy-only"), ("restore", "patched"), ("restore", "privacy-only"),
+        }:
             require_closed(app)
             with tempfile.TemporaryDirectory(prefix=f".{app.name}.privacy-", dir=app.parent) as folder:
                 action = apply if args.command == "apply" else restore
